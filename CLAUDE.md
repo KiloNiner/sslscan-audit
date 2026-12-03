@@ -60,7 +60,9 @@ parse_args()
 
 **STARTTLS auto-detection:** `STARTTLS_PORTS` maps port numbers to sslscan `--starttls-<proto>` flags. Ports absent from the map (443, 465, 993, …) are treated as implicit TLS.
 
-**Global mutable CI gates:** `STRICT_PQ`, `STRICT_PQ_HYBRID`, `MIN_SCORE_RANK`, and `FAIL_ON` are module-level globals set once in `main()`. They are read by `PortResult.finding_tags()` / `has_findings()` and the Markdown/HTML renderers. Changing their values in tests requires direct assignment (the `_restore_gates` fixture snapshots and restores them). Gate tags (`NO-PQ`, `NO-PQ-HYBRID`, `BELOW-MIN-SCORE`) are only emitted when the corresponding gate is active — either via its flag or by being named in `--fail-on`.
+**Global mutable CI gates:** `STRICT_PQ`, `STRICT_PQ_HYBRID`, `NSA_ADVISORY`, `MIN_SCORE_RANK`, and `FAIL_ON` are module-level globals set once in `main()`. They are read by `PortResult.finding_tags()` / `has_findings()` and the Markdown/HTML renderers. Changing their values in tests requires direct assignment (the `_restore_gates` fixture snapshots and restores them). Gate tags (`NO-PQ`, `NO-PQ-HYBRID`, `BELOW-MIN-SCORE`) are only emitted when the corresponding gate is active — either via its flag or by being named in `--fail-on`.
+
+**NSA-advisory gate:** `NSA_ADVISORY` (`--nsa-advisory`) is a fifth module-level gate. It emits `NON-CNSA-KEX`, `NON-CNSA-CERT`, `WEAK-DH` and `RSA-BELOW-3072` (`ADVISORY_FINDING_TAGS`, part of `GATE_FINDING_TAGS`) via `PortResult.non_cnsa_kex()` / `weak_dh()` and `Certificate.advisory_weaknesses()`; naming any of them in `--fail-on` also activates the checks. Source: https://words.filippo.io/nsa-advisory/ (anything outside CNSA — i.e. EC curves other than P-384/P-521, EdDSA, DSA, deprecated DH — plus RSA-3072 as the stopgap floor). `_non_cnsa_curve()` classifies group/curve names; PQ, hybrid and FFDHE names never match.
 
 **Finding-tag taxonomy:** `KNOWN_FINDING_TAGS` is the canonical vocabulary shared by `--fail-on` validation, the JSON/CSV `finding_tags` fields, SARIF rule IDs (`SARIF_RULE_META`), and baseline diffing. Adding a new weakness check means adding its tag here and to `SARIF_RULE_META`.
 
@@ -99,6 +101,7 @@ All five formats (`md`, `csv`, `json`, `html`, `sarif`) are dispatched through `
 - Cipher weakness detection (OpenSSL and IANA names)
 - Certificate weakness detection (expiry, weak signature digests)
 - Finding tags and CI gates (`--fail-on`, `--strict-pq-hybrid`)
+- NSA-advisory checks (`TestNsaAdvisory`: curve classification, cert key/signature checks, weak DH)
 - Post-quantum group/cert detection
 - Strength ranking and rollup
 - `plan_jobs` STARTTLS/SNI wiring

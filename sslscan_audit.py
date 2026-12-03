@@ -25,7 +25,8 @@ XML parsing is exact — no scraping of human-readable sslscan output.
 Usage:
   sslscan_audit.py [--host HOST ...] [--cidr CIDR ...] [--domains FILE] \\
                    [--ports PORT ...] [--workers N] [--ipv6] \\
-                   [--strict-pq] [--strict-pq-hybrid] [--min-score LABEL] \\
+                   [--strict-pq] [--strict-pq-hybrid] [--nsa-advisory] \\
+                   [--min-score LABEL] \\
                    [--fail-on TAG ...] [--baseline FILE] \\
                    [--format md csv json html sarif] [--output STEM]
 """
@@ -83,7 +84,7 @@ DEFAULT_SOCKET_TIMEOUT  = 5   # seconds, passed to sslscan --timeout
 SUBPROC_TIMEOUT_FACTOR  = 12  # subprocess wall-clock = factor * socket_timeout + 30
 
 # Tool version — bump when the report schema or scoring logic changes.
-SCRIPT_VERSION = "0.5.0"
+SCRIPT_VERSION = "0.6.0"
 
 # Mutable runtime config (set in main() so we don't have to plumb it through
 # every helper).  STRICT_PQ promotes "no PQ key-exchange" to a finding;
@@ -94,6 +95,9 @@ SCRIPT_VERSION = "0.5.0"
 # everything regardless.
 STRICT_PQ = False
 STRICT_PQ_HYBRID = False
+# NSA_ADVISORY enables the checks derived from the NSA's Dec-2026 PQC
+# advisory (non-CNSA key exchange / certificate algorithms, weak DH, RSA < 3072).
+NSA_ADVISORY = False
 MIN_SCORE_RANK: int | None = None   # None disables the gate
 FAIL_ON: frozenset[str] | None = None  # None = every tag counts
 
@@ -111,7 +115,15 @@ CERT_FINDING_TAGS = frozenset({"EXPIRED", "SHA1-SIGNATURE", "MD5-SIGNATURE"})
 PORT_FINDING_TAGS = frozenset({
     "WEAK-PROTOCOL", "HEARTBLEED", "TLS-COMPRESSION", "INSECURE-RENEG",
 })
-GATE_FINDING_TAGS = frozenset({"NO-PQ", "NO-PQ-HYBRID", "BELOW-MIN-SCORE"})
+# Tags from the NSA PQC advisory (see RE_NON_CNSA_* below).  Like the other
+# gate tags they are only produced when --nsa-advisory is set or the tag is
+# named in --fail-on, because nearly every endpoint on the internet today
+# still offers X25519/P-256 and would otherwise flip to "flagged".
+ADVISORY_FINDING_TAGS = frozenset({
+    "NON-CNSA-KEX", "NON-CNSA-CERT", "WEAK-DH", "RSA-BELOW-3072",
+})
+GATE_FINDING_TAGS = (frozenset({"NO-PQ", "NO-PQ-HYBRID", "BELOW-MIN-SCORE"})
+                     | ADVISORY_FINDING_TAGS)
 KNOWN_FINDING_TAGS = (CIPHER_FINDING_TAGS | CERT_FINDING_TAGS
                       | PORT_FINDING_TAGS | GATE_FINDING_TAGS)
 
@@ -164,6 +176,38 @@ RE_PQ_SIG = re.compile(
 # The negative lookahead keeps sha256/sha384/sha512 from matching.
 RE_CERT_SHA1 = re.compile(r"sha-?1(?!\d)", re.I)
 RE_CERT_MD   = re.compile(r"\bmd[245]", re.I)
+
+# NSA advisory (https://words.filippo.io/nsa-advisory/): inventory anything
+# outside CNSA 1.0/2.0 — DSA, EdDSA, "elliptic curves other than P-384 or
+# P-521", deprecated DH groups — and use RSA 3072+ / P-384 as the stopgap base
+# for roots until ML-DSA is available.
+# Curve/group names that ARE acceptable (P-384, P-521 in their many spellings).
+RE_CNSA_CURVE = re.compile(r"384|521")
+# Anything that looks like an elliptic-curve group/curve name.
+RE_EC_NAME = re.compile(
+    r"x25519|x448|ed25519|ed448|curve25519|curve448|secp|sect|prime\d|"
+    r"\bP-?\d{3}\b|nist|brainpool|c2pnb|c2tnb|wap-",
+    re.I,
+)
+# Finite-field DH group names (RFC 7919 ffdhe2048, …).
+RE_FFDHE = re.compile(r"ffdhe(\d+)", re.I)
+# Certificate signature algorithms outside CNSA: EdDSA and (finite-field) DSA.
+RE_NON_CNSA_SIG = re.compile(r"ed25519|ed448|\bdsa-?with|dsawith", re.I)
+RE_NON_CNSA_PK = re.compile(r"ed25519|ed448|^dsa$", re.I)
+WEAK_DH_BITS = 2048
+MIN_RSA_BITS = 3072
+
+
+def _non_cnsa_curve(name: str) -> bool:
+    """True if *name* is an elliptic-curve group/curve that CNSA does not
+    allow (everything except P-384 / P-521).  PQ and hybrid groups, FFDHE
+    groups and names we cannot classify as EC are never flagged here."""
+    if not name or RE_PQ_GROUP.search(name) or RE_FFDHE.search(name):
+        return False
+    if not RE_EC_NAME.search(name):
+        return False
+    return not RE_CNSA_CURVE.search(name)
+
 
 # sslscan strength labels in ascending order of safety.
 # Used to compute a per-port "worst observed strength" — analogous to an
@@ -305,6 +349,23 @@ class Certificate:
             tags.append("MD5-SIGNATURE")
         return tags
 
+    def advisory_weaknesses(self) -> list[str]:
+        """NSA-advisory certificate checks (gated; see ADVISORY_FINDING_TAGS):
+        EdDSA/DSA/non-P-384/P-521 keys or signatures, and RSA below 3072."""
+        tags: list[str] = []
+        pk = self.pk_type or ""
+        if (RE_NON_CNSA_PK.search(pk)
+                or RE_NON_CNSA_SIG.search(self.signature_algorithm or "")
+                or (self.pk_curve and _non_cnsa_curve(self.pk_curve))):
+            tags.append("NON-CNSA-CERT")
+        if pk.upper() == "RSA":
+            try:
+                if 0 < int(self.pk_bits) < MIN_RSA_BITS:
+                    tags.append("RSA-BELOW-3072")
+            except ValueError:
+                pass
+        return tags
+
 
 @dataclass
 class PortResult:
@@ -339,6 +400,30 @@ class PortResult:
     def pq_groups(self) -> list[KexGroup]:
         """All advertised post-quantum (or PQ-hybrid) key-exchange groups."""
         return [g for g in self.groups if g.is_pq()]
+
+    def non_cnsa_kex(self) -> list[str]:
+        """Classical EC key-exchange groups/curves offered that CNSA does not
+        allow (X25519, X448, P-256, brainpool, …).  Looks at both the TLS
+        supported-groups list and the per-cipher ECDHE curve."""
+        names = {g.name for g in self.groups if _non_cnsa_curve(g.name)}
+        names |= {c.curve for c in self.ciphers if _non_cnsa_curve(c.curve)}
+        return sorted(names)
+
+    def weak_dh(self) -> list[str]:
+        """Finite-field DH parameters below WEAK_DH_BITS (cipher suites with
+        a small DHE size, and ffdheNNNN groups below the floor)."""
+        out: set[str] = set()
+        for c in self.ciphers:
+            try:
+                if c.dhe_bits and 0 < int(c.dhe_bits) < WEAK_DH_BITS:
+                    out.add(f"{c.name} (DHE-{c.dhe_bits}b)")
+            except ValueError:
+                continue
+        for g in self.groups:
+            m = RE_FFDHE.search(g.name)
+            if m and int(m.group(1)) < WEAK_DH_BITS:
+                out.add(g.name)
+        return sorted(out)
 
     def pq_kex_supported(self) -> bool:
         return bool(self.pq_groups())
@@ -383,9 +468,9 @@ class PortResult:
     def finding_tags(self) -> set[str]:
         """Every finding tag present on this port (see KNOWN_FINDING_TAGS).
 
-        Gate tags (NO-PQ, NO-PQ-HYBRID, BELOW-MIN-SCORE) are only produced
-        when the corresponding gate is active — either via its dedicated flag
-        or by being named in --fail-on — so that default runs are unchanged."""
+        Gate tags (NO-PQ, NO-PQ-HYBRID, BELOW-MIN-SCORE and the NSA-advisory
+        tags) are only produced when the corresponding gate is active —
+        either via its dedicated flag or by being named in --fail-on — so that default runs are unchanged."""
         tags: set[str] = set()
         if self.weak_protocols():
             tags.add("WEAK-PROTOCOL")
@@ -404,6 +489,13 @@ class PortResult:
         if ((STRICT_PQ_HYBRID or "NO-PQ-HYBRID" in fail_on)
                 and self.pq_kex_kind() != "hybrid"):
             tags.add("NO-PQ-HYBRID")
+        adv = NSA_ADVISORY or bool(fail_on & ADVISORY_FINDING_TAGS)
+        if adv:
+            if self.non_cnsa_kex():
+                tags.add("NON-CNSA-KEX")
+            if self.weak_dh():
+                tags.add("WEAK-DH")
+            tags.update(self.cert.advisory_weaknesses())
         if MIN_SCORE_RANK is not None and self.overall_strength():
             if _strength_rank(self.overall_strength()) < MIN_SCORE_RANK:
                 tags.add("BELOW-MIN-SCORE")
@@ -495,6 +587,15 @@ def parse_args() -> argparse.Namespace:
                    help="Like --strict-pq, but require a hybrid (PQ + classical) "
                         "group specifically: endpoints offering only pure-PQ "
                         "groups are also treated as findings.")
+    p.add_argument("--nsa-advisory", action="store_true",
+                   help="Enable the checks derived from the NSA's PQC advisory "
+                        "(Dec 2026): flag endpoints offering classical EC key "
+                        "exchange outside P-384/P-521 (X25519, P-256, …; "
+                        "NON-CNSA-KEX), certificates using EdDSA, DSA or "
+                        "non-P-384/P-521 EC keys (NON-CNSA-CERT), finite-field "
+                        "DH below 2048 bits (WEAK-DH) and RSA keys below 3072 "
+                        "bits (RSA-BELOW-3072). Off by default because almost "
+                        "every endpoint still offers X25519/P-256.")
     p.add_argument("--min-score", metavar="LABEL",
                    choices=STRENGTH_BUCKETS, default=None,
                    help="Treat any endpoint whose overall sslscan strength score "
@@ -505,8 +606,9 @@ def parse_args() -> argparse.Namespace:
                    help="Restrict the exit-code gate to these finding tags "
                         "(comma- or space-separated, case-insensitive). "
                         "Reports still show every finding; only the named tags "
-                        "flag endpoints and drive exit code 1. Naming NO-PQ or "
-                        "NO-PQ-HYBRID activates that PQ gate implicitly. "
+                        "flag endpoints and drive exit code 1. Naming NO-PQ, "
+                        "NO-PQ-HYBRID or an NSA-advisory tag (see "
+                        "--nsa-advisory) activates that gate implicitly. "
                         f"Valid tags: {', '.join(sorted(KNOWN_FINDING_TAGS))}.")
     p.add_argument("--baseline", metavar="FILE",
                    help="Previous JSON report (--format json, script ≥ 0.5.0) "
@@ -1181,6 +1283,7 @@ def collect_run_metadata(
         gates={
             "strict_pq": STRICT_PQ,
             "strict_pq_hybrid": STRICT_PQ_HYBRID,
+            "nsa_advisory": NSA_ADVISORY,
             "min_score": gate_label,
             "fail_on": sorted(FAIL_ON) if FAIL_ON is not None else None,
             "baseline": getattr(args, "baseline", None),
@@ -1443,6 +1546,8 @@ def _md_section_summary(args, scan_date, dom_count, cidr_count,
         strict_note_parts.append("strict-pq")
     if STRICT_PQ_HYBRID:
         strict_note_parts.append("strict-pq-hybrid")
+    if NSA_ADVISORY:
+        strict_note_parts.append("nsa-advisory")
     if MIN_SCORE_RANK is not None:
         # Find label name for the rank
         rank_label = next(
@@ -1471,6 +1576,7 @@ def _md_section_summary(args, scan_date, dom_count, cidr_count,
         f"| Parallel workers | {args.workers} |",
         f"| Strict PQ mode | {'enabled' if STRICT_PQ else 'disabled'} |",
         f"| Strict PQ-hybrid mode | {'enabled' if STRICT_PQ_HYBRID else 'disabled'} |",
+        f"| NSA advisory checks | {'enabled' if NSA_ADVISORY else 'disabled'} |",
         f"| Minimum sslscan score gate | {min_score_row_value} |",
         f"| Fail-on filter | {', '.join(sorted(FAIL_ON)) if FAIL_ON is not None else 'disabled'} |",
         f"| Endpoints with at least one reachable TLS port | {len(reachable)} |",
@@ -2024,6 +2130,22 @@ SARIF_RULE_META: dict[str, tuple[str, str, str]] = {
     "NO-PQ-HYBRID": ("warning", "No hybrid post-quantum key exchange",
         "No hybrid (PQ + classical) group is offered. Hybrids such as "
         "X25519MLKEM768 are the recommended transition deployment."),
+    "NON-CNSA-KEX": ("warning", "Classical key exchange outside CNSA (NSA advisory)",
+        "The endpoint offers elliptic-curve key exchange on a curve other "
+        "than P-384/P-521 (e.g. X25519, P-256). The NSA's Dec 2026 advisory "
+        "treats 256-bit ECC as weakened and asks for an immediate move to "
+        "ML-KEM hybrids (RFC 10024 / X25519MLKEM768)."),
+    "NON-CNSA-CERT": ("warning", "Certificate algorithm outside CNSA (NSA advisory)",
+        "The certificate uses EdDSA, DSA or an EC key/curve other than "
+        "P-384/P-521 (e.g. P-256, Ed25519), none of which CNSA 1.0/2.0 "
+        "approves. Move to ML-DSA, or P-384 / RSA-3072 as a stopgap."),
+    "WEAK-DH": ("warning", "Deprecated finite-field DH parameters",
+        "Finite-field Diffie-Hellman below 2048 bits is deprecated "
+        "(Logjam) and called out by the NSA's PQC advisory."),
+    "RSA-BELOW-3072": ("warning", "RSA key below 3072 bits (NSA advisory)",
+        "The NSA advisory names RSA-3072 (or P-384) as the minimum base size "
+        "when updating PKI; 2048-bit keys are tolerated only for legacy "
+        "support."),
     "BELOW-MIN-SCORE": ("warning", "sslscan strength below configured minimum",
         "The endpoint's worst-of sslscan strength label is below the "
         "--min-score gate configured for this run."),
@@ -2044,6 +2166,15 @@ def _sarif_detail(pr: PortResult, tag: str) -> str:
         return f"Signature algorithm: {pr.cert.signature_algorithm}."
     if tag == "HEARTBLEED":
         return "Vulnerable protocols: " + ", ".join(pr.heartbleed_vulnerable) + "."
+    if tag == "NON-CNSA-KEX":
+        return "Groups/curves: " + ", ".join(pr.non_cnsa_kex()) + "."
+    if tag == "WEAK-DH":
+        return "Affected: " + ", ".join(pr.weak_dh()) + "."
+    if tag in ("NON-CNSA-CERT", "RSA-BELOW-3072"):
+        c = pr.cert
+        return (f"Public key: {c.pk_type} {c.pk_bits}"
+                + (f" ({c.pk_curve})" if c.pk_curve else "")
+                + f"; signature: {c.signature_algorithm}.")
     if tag == "BELOW-MIN-SCORE":
         return f"Overall strength: {pr.overall_strength()}."
     return ""
@@ -2774,6 +2905,8 @@ def _html_section_summary(args, scan_date, dom_count, cidr_count,
         gates.append("strict-pq")
     if STRICT_PQ_HYBRID:
         gates.append("strict-pq-hybrid")
+    if NSA_ADVISORY:
+        gates.append("nsa-advisory")
     if MIN_SCORE_RANK is not None:
         lbl = next((k for k, r in STRENGTH_ORDER.items() if r == MIN_SCORE_RANK), "?")
         gates.append(f"min-score≥{lbl}")
@@ -3170,9 +3303,10 @@ def render_one(fmt, hosts, args, scan_date, domain_meta, domain_count,
 def main() -> int:
     args = parse_args()
 
-    global STRICT_PQ, STRICT_PQ_HYBRID, MIN_SCORE_RANK, FAIL_ON
+    global STRICT_PQ, STRICT_PQ_HYBRID, NSA_ADVISORY, MIN_SCORE_RANK, FAIL_ON
     STRICT_PQ = bool(args.strict_pq)
     STRICT_PQ_HYBRID = bool(args.strict_pq_hybrid)
+    NSA_ADVISORY = bool(args.nsa_advisory)
     MIN_SCORE_RANK = _strength_rank(args.min_score) if args.min_score else None
     FAIL_ON = frozenset(args.fail_on) if args.fail_on else None
 
@@ -3191,6 +3325,10 @@ def main() -> int:
     if STRICT_PQ_HYBRID:
         log.info("Strict PQ-hybrid mode: endpoints without a hybrid "
                  "(PQ + classical) group will be treated as findings")
+    if NSA_ADVISORY:
+        log.info("NSA advisory mode: non-CNSA key exchange/certificate "
+                 "algorithms, weak DH and RSA < 3072 will be treated as "
+                 "findings")
     if MIN_SCORE_RANK is not None:
         log.info("Min-score gate: endpoints scored below '%s' will be treated "
                  "as findings", args.min_score)

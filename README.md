@@ -151,8 +151,9 @@ fail (exit code `1`) until they are fixed:
 | --- | --- |
 | `--strict-pq` | Treat any endpoint that doesn't negotiate a post-quantum key-exchange group as a finding. Useful for enforcing PQ readiness across a fleet. |
 | `--strict-pq-hybrid` | Like `--strict-pq`, but require a *hybrid* (PQ + classical) group specifically — endpoints offering only pure-PQ groups are also flagged. |
+| `--nsa-advisory` | Enable the checks derived from the [NSA's PQC advisory](https://words.filippo.io/nsa-advisory/) : flag anything outside CNSA 1.0/2.0 — classical EC key exchange other than P-384/P-521 (`NON-CNSA-KEX`: X25519, X448, P-256, brainpool, …), certificates using EdDSA, DSA or non-P-384/P-521 EC keys (`NON-CNSA-CERT`), finite-field DH below 2048 bits (`WEAK-DH`) and RSA keys below 3072 bits (`RSA-BELOW-3072`). Off by default, since nearly every endpoint still offers X25519/P-256; combine with `--strict-pq-hybrid` to track the move to `X25519MLKEM768`. |
 | `--min-score LABEL` | Treat any endpoint scored below `LABEL` as a finding. Choices, worst → best: `null`, `anonymous`, `weak`, `medium`, `acceptable`, `good`, `strong`. |
-| `--fail-on TAG [TAG ...]` | Restrict the exit-code gate to specific finding tags (comma- or space-separated, case-insensitive). Reports still show every finding; only the named tags flag endpoints and drive exit code `1`. Naming `NO-PQ` or `NO-PQ-HYBRID` activates that PQ gate implicitly, so `--fail-on NO-PQ-HYBRID` alone gives you a CI run that fails *only* on missing hybrid PQ support. |
+| `--fail-on TAG [TAG ...]` | Restrict the exit-code gate to specific finding tags (comma- or space-separated, case-insensitive). Reports still show every finding; only the named tags flag endpoints and drive exit code `1`. Naming `NO-PQ`, `NO-PQ-HYBRID` or any NSA-advisory tag activates that gate implicitly, so `--fail-on NO-PQ-HYBRID` alone gives you a CI run that fails *only* on missing hybrid PQ support. |
 | `--baseline FILE` | Diff against a previous JSON report (`--format json`, script ≥ 0.5.0): exit `1` only if an endpoint:port shows a finding tag that wasn't in the baseline (a regression). Pre-existing findings are still reported but don't fail the run — ideal for ratcheting a fleet toward a target posture without a big-bang cleanup. Also carries the baseline's trend history forward (see below). |
 
 ### Trend history
@@ -197,6 +198,7 @@ rule IDs:
 | `NULL`, `ANON`, `EXPORT`, `DES/3DES`, `RC4`, `SHA1-MAC`, `CBC-OLD-TLS`, `NO-PFS` | cipher suites | Per-cipher weaknesses |
 | `EXPIRED`, `SHA1-SIGNATURE`, `MD5-SIGNATURE` | certificate | Certificate expired / weak signature digest |
 | `HEARTBLEED`, `TLS-COMPRESSION`, `INSECURE-RENEG` | handshake checks | Protocol-level vulnerabilities |
+| `NON-CNSA-KEX`, `NON-CNSA-CERT`, `WEAK-DH`, `RSA-BELOW-3072` | NSA advisory gates | Only produced with `--nsa-advisory` or when named in `--fail-on`. RSA < 3072 is checked on the presented (leaf) certificate; the advisory's 3072 floor is aimed at roots, which sslscan cannot see |
 | `NO-PQ`, `NO-PQ-HYBRID`, `BELOW-MIN-SCORE` | CI gates | Only produced when the corresponding gate is active (via its flag or by being named in `--fail-on`) |
 
 ### Output
