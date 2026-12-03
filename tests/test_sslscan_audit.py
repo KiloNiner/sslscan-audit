@@ -527,9 +527,11 @@ class TestCertificateWeaknesses:
 @pytest.fixture
 def _restore_gates():
     """Snapshot and restore the module-level gate globals around a test."""
-    saved = (sa.STRICT_PQ, sa.STRICT_PQ_HYBRID, sa.MIN_SCORE_RANK, sa.FAIL_ON)
+    saved = (sa.STRICT_PQ, sa.STRICT_PQ_HYBRID, sa.MIN_SCORE_RANK, sa.FAIL_ON,
+             sa.NSA_ADVISORY)
     yield
-    sa.STRICT_PQ, sa.STRICT_PQ_HYBRID, sa.MIN_SCORE_RANK, sa.FAIL_ON = saved
+    (sa.STRICT_PQ, sa.STRICT_PQ_HYBRID, sa.MIN_SCORE_RANK, sa.FAIL_ON,
+     sa.NSA_ADVISORY) = saved
 
 
 class TestFindingTags:
@@ -589,6 +591,94 @@ class TestFindingTags:
 # ---------------------------------------------------------------------------
 # 6. Post-quantum detection
 # ---------------------------------------------------------------------------
+
+class TestNsaAdvisory:
+    """Checks derived from the NSA PQC advisory (--nsa-advisory)."""
+
+    @staticmethod
+    def _pr(groups=(), cert=None, ciphers=()):
+        pr = PortResult(port=443, reachable=True)
+        pr.groups = [KexGroup(protocol="TLSv1.3", name=n, bits=256,
+                              strength="good") for n in groups]
+        pr.ciphers = list(ciphers)
+        if cert is not None:
+            pr.cert = cert
+        return pr
+
+    @pytest.mark.parametrize("name,flagged", [
+        ("x25519", True), ("x448", True), ("secp256r1 (NIST P-256)", True),
+        ("prime256v1", True), ("brainpoolP256r1", True), ("secp256k1", True),
+        ("secp384r1 (NIST P-384)", False), ("secp521r1", False),
+        ("P-384", False), ("X25519MLKEM768", False),
+        ("SecP384r1MLKEM1024", False), ("ffdhe2048", False), ("", False),
+    ])
+    def test_non_cnsa_curve(self, name, flagged):
+        assert sa._non_cnsa_curve(name) is flagged
+
+    def test_off_by_default(self):
+        pr = self._pr(groups=["x25519"])
+        assert not pr.finding_tags() & sa.ADVISORY_FINDING_TAGS
+        assert not pr.has_findings()
+
+    def test_kex_flagged_when_enabled(self, _restore_gates):
+        sa.NSA_ADVISORY = True
+        pr = self._pr(groups=["x25519", "X25519MLKEM768"])
+        assert "NON-CNSA-KEX" in pr.finding_tags()
+        assert pr.non_cnsa_kex() == ["x25519"]
+
+    def test_p384_only_is_clean(self, _restore_gates):
+        sa.NSA_ADVISORY = True
+        pr = self._pr(groups=["secp384r1 (NIST P-384)", "MLKEM1024"])
+        assert not pr.finding_tags() & sa.ADVISORY_FINDING_TAGS
+
+    def test_cipher_curve_counts(self, _restore_gates):
+        sa.NSA_ADVISORY = True
+        c = Cipher(status="accepted", protocol="TLSv1.2",
+                   name="ECDHE-RSA-AES256-GCM-SHA384", bits=256,
+                   cipher_id="0xc030", strength="strong", curve="P-256",
+                   ecdhe_bits="256")
+        assert "NON-CNSA-KEX" in self._pr(ciphers=[c]).finding_tags()
+
+    def test_fail_on_activates_gate(self, _restore_gates):
+        pr = self._pr(groups=["x25519"])
+        sa.FAIL_ON = frozenset({"NON-CNSA-KEX"})
+        assert "NON-CNSA-KEX" in pr.finding_tags()
+        assert pr.has_findings()
+
+    def test_fail_on_other_tag_ignores_advisory(self, _restore_gates):
+        sa.NSA_ADVISORY = True
+        sa.FAIL_ON = frozenset({"RC4"})
+        assert not self._pr(groups=["x25519"]).has_findings()
+
+    @pytest.mark.parametrize("pk_type,bits,curve,sig,expected", [
+        ("EC", "256", "prime256v1", "ecdsa-with-SHA256", {"NON-CNSA-CERT"}),
+        ("EC", "384", "secp384r1", "ecdsa-with-SHA384", set()),
+        ("ED25519", "256", "", "ED25519", {"NON-CNSA-CERT"}),
+        ("DSA", "2048", "", "dsa_with_SHA256", {"NON-CNSA-CERT"}),
+        ("RSA", "2048", "", "sha256WithRSAEncryption", {"RSA-BELOW-3072"}),
+        ("RSA", "3072", "", "sha384WithRSAEncryption", set()),
+        ("RSA", "4096", "", "sha384WithRSAEncryption", set()),
+        ("RSA", "", "", "sha256WithRSAEncryption", set()),
+    ])
+    def test_certificate(self, pk_type, bits, curve, sig, expected):
+        cert = Certificate(pk_type=pk_type, pk_bits=bits, pk_curve=curve,
+                           signature_algorithm=sig)
+        assert set(cert.advisory_weaknesses()) == expected
+
+    def test_weak_dh(self, _restore_gates):
+        sa.NSA_ADVISORY = True
+        c = Cipher(status="accepted", protocol="TLSv1.2",
+                   name="DHE-RSA-AES128-SHA256", bits=128, cipher_id="0x67",
+                   strength="acceptable", dhe_bits="1024")
+        assert "WEAK-DH" in self._pr(ciphers=[c]).finding_tags()
+        assert "WEAK-DH" not in self._pr(groups=["ffdhe2048"]).finding_tags()
+        assert "WEAK-DH" in self._pr(groups=["ffdhe1024"]).finding_tags()
+
+    def test_sarif_rules_cover_tags(self):
+        for tag in sa.ADVISORY_FINDING_TAGS:
+            assert tag in sa.SARIF_RULE_META
+            assert tag in sa.KNOWN_FINDING_TAGS
+
 
 class TestPQDetection:
     def _group(self, name, protocol="TLSv1.3", bits=256):
